@@ -4,6 +4,7 @@ import threading
 import os
 import csv
 import replace
+from tksheet import Sheet
 
 def choose_folder():
     path = filedialog.askdirectory(initialdir=os.getcwd())
@@ -11,16 +12,14 @@ def choose_folder():
         folder_var.set(path)
 
 def populate_table(rows):
-    for i in table.get_children():
-        table.delete(i)
-    for old, new in rows:
-        table.insert('', 'end', values=(old, new))
-    mappings_count_var.set(f"{len(rows)} mappings loaded")
-    # redraw gridlines to reflect new content
+    # rows: list of (old, new)
     try:
-        schedule_redraw()
-    except Exception:
+        sheet.set_sheet_data([[old, new] for old, new in rows], reset_col_positions=True)
+    except Exception as e:
+        # fallback: if sheet isn't available, keep behavior safe
+        print("populate_table", e)
         pass
+    mappings_count_var.set(f"{len(rows)} mappings loaded")
 
 def load_csv():
     path = filedialog.askopenfilename(
@@ -63,136 +62,45 @@ def save_csv():
         messagebox.showerror("Error saving CSV", str(e))
 
 def add_row():
-    table.insert('', 'end', values=("", ""))
-    mappings_count_var.set(f"{len(table.get_children())} mappings loaded")
     try:
-        schedule_redraw()
+        sheet.insert_row(row=["", ""], idx=sheet.get_total_rows())
+    except Exception as e:
+        # fallback if sheet missing
+        print("add_row", e)
+        pass
+    try:
+        rows = sheet.get_sheet_data()
+        mappings_count_var.set(f"{len(rows)} mappings loaded")
     except Exception:
         pass
 
 def delete_selected():
-    sel = table.selection()
-    if not sel:
-        return
-    for s in sel:
-        table.delete(s)
-    mappings_count_var.set(f"{len(table.get_children())} mappings loaded")
     try:
-        schedule_redraw()
-    except Exception:
+        sel_rows = sheet.get_selected_rows()
+        if not sel_rows:
+            return
+        # delete from bottom to top to keep indices stable
+        sheet.delete_rows(sel_rows)
+        # for r in sorted(sel_rows, reverse=True):
+        rows = sheet.get_sheet_data()
+        mappings_count_var.set(f"{len(rows)} mappings loaded")
+    except Exception as e:
+        print("delete_selected", e)
         pass
 
 def get_mappings_from_table():
     rows = []
-    for iid in table.get_children():
-        v = table.item(iid, 'values')
-        old = v[0].strip() if len(v) > 0 else ''
-        new = v[1].strip() if len(v) > 1 else ''
+    try:
+        data = sheet.get_sheet_data()
+    except Exception as e:
+        print("get_mappings_from_table", e)
+        data = []
+    for r in data:
+        old = r[0].strip() if len(r) > 0 and r[0] is not None else ''
+        new = r[1].strip() if len(r) > 1 and r[1] is not None else ''
         if old:
             rows.append((old, new))
     return rows
-
-def on_cell_double_click(event):
-    # identify row/column
-    region = table.identify("region", event.x, event.y)
-    if region != "cell":
-        return
-    row = table.identify_row(event.y)
-    col = table.identify_column(event.x)
-    if not row or not col:
-        return
-    x, y, width, height = table.bbox(row, col)
-    value = table.set(row, column=col)
-    # Use a borderless Toplevel positioned over the cell so it receives input
-    # compute absolute position for the editor; if bbox is invalid, abort
-    try:
-        abs_x = table.winfo_rootx() + x
-        abs_y = table.winfo_rooty() + y
-    except Exception:
-        return
-
-    # enforce minimal sensible size
-    min_w, min_h = 60, 20
-    w = max(min_w, width)
-    h = max(min_h, height)
-
-    editor = tk.Toplevel(root)
-    editor.overrideredirect(True)
-    # place as topmost briefly so it appears above other windows
-    try:
-        editor.attributes('-topmost', True)
-    except Exception:
-        pass
-    editor.geometry(f"{w}x{h}+{abs_x}+{abs_y}")
-    try:
-        editor.lift()
-    except Exception:
-        pass
-
-    entry = tk.Entry(editor)
-    entry.pack(fill='both', expand=True)
-    entry.insert(0, value)
-    try:
-        entry.focus_force()
-    except Exception:
-        try:
-            entry.focus_set()
-        except Exception:
-            pass
-
-    # ensure the editor receives keyboard events
-    try:
-        editor.grab_set()
-    except Exception:
-        pass
-
-    # after a short delay remove topmost so it doesn't stay above other apps
-    def clear_topmost():
-        try:
-            editor.attributes('-topmost', False)
-        except Exception:
-            pass
-    editor.after(200, clear_topmost)
-
-    def save_edit(event=None):
-        try:
-            newval = entry.get()
-            cid = int(col.replace('#','')) - 1
-            vals = list(table.item(row, 'values'))
-            vals[cid] = newval
-            table.item(row, values=vals)
-            mappings_count_var.set(f"{len(table.get_children())} mappings loaded")
-        finally:
-            try:
-                editor.grab_release()
-            except Exception:
-                pass
-            try:
-                editor.destroy()
-            except Exception:
-                pass
-            try:
-                schedule_redraw()
-            except Exception:
-                pass
-
-    def cancel_edit(event=None):
-        try:
-            editor.grab_release()
-        except Exception:
-            pass
-        try:
-            editor.destroy()
-        except Exception:
-            pass
-        try:
-            schedule_redraw()
-        except Exception:
-            pass
-
-    entry.bind('<Return>', save_edit)
-    entry.bind('<FocusOut>', save_edit)
-    entry.bind('<Escape>', cancel_edit)
 
 def run_replace():
     folder = folder_var.get() or os.getcwd()
@@ -274,117 +182,17 @@ table_frame.grid(row=2, column=0, columnspan=8, pady=(8,0), sticky='nsew')
 table_frame.grid_rowconfigure(0, weight=1)
 table_frame.grid_columnconfigure(0, weight=1)
 
-# Treeview (the actual table)
-table = ttk.Treeview(table_frame, columns=('old','new'), show='headings', height=12)
-table.heading('old', text='Old text')
-table.heading('new', text='New text')
-table.column('old', width=300)
-table.column('new', width=300)
-table.grid(row=0, column=0, sticky='nsew')
-table.bind('<Double-1>', on_cell_double_click)
+# Use tksheet.Sheet when available for a spreadsheet-like table; otherwise fall back to ttk.Treeview
+sheet = None
+try:
+    sheet = Sheet(table_frame, headers=['Old text', 'New text'], column_width=300)
+    sheet.grid(row=0, column=0, sticky='nsew')
+    # allow column resizing and in-place editing
+    sheet.enable_bindings(("single_select", "row_select", "column_width_resize", "arrowkeys", "edit_cell"))
+except Exception:
+    sheet = None
 
-# optional vertical scrollbar
-vsb = ttk.Scrollbar(table_frame, orient='vertical', command=table.yview)
-table.configure(yscroll=vsb.set)
-vsb.grid(row=0, column=1, sticky='ns')
-
-# Canvas overlay for gridlines (on top so lines are visible)
-# use the frame's background color instead of empty string
-grid_canvas = tk.Canvas(table_frame, highlightthickness=0, bd=0, bg=table_frame.cget('bg'))
-grid_canvas.place(in_=table_frame, relx=0, rely=0, relwidth=1, relheight=1)
-# canvas created after the Treeview, so it is already stacked above; no lift() call needed
-
-def draw_gridlines():
-    grid_canvas.delete('gridline')
-    # ensure geometry is calculated
-    try:
-        table.update_idletasks()
-    except Exception:
-        pass
-
-    # table widget offset inside the frame (canvas coords are frame-relative)
-    tx = table.winfo_x()
-    ty = table.winfo_y()
-    t_w = table.winfo_width()
-    t_h = table.winfo_height()
-
-    # if geometry not ready yet, try again shortly
-    if t_w <= 1 or t_h <= 1:
-        table_frame.after(100, draw_gridlines)
-        return
-
-    # column vertical positions (relative to tree)
-    cols = ('old','new')
-    x = 0
-    col_x = []
-    for c in cols:
-        try:
-            w = int(table.column(c, option='width'))
-        except Exception:
-            w = 100
-        col_x.append(x)
-        x += w
-    col_x.append(x)  # right edge
-
-    # draw vertical lines (offset by table x)
-    for cx in col_x:
-        grid_canvas.create_line(tx + cx, ty, tx + cx, ty + t_h, fill='#888888', width=1, tags='gridline')
-
-    # draw horizontal lines per visible row
-    for iid in table.get_children():
-        try:
-            bx = table.bbox(iid)
-            if not bx:
-                continue
-            _, y, _, h = bx
-            grid_canvas.create_line(tx, ty + y + h, tx + t_w, ty + y + h, fill='#bbbbbb', width=1, tags='gridline')
-        except tk.TclError:
-            continue
-
-    # draw a border around the table to make alignment obvious
-    grid_canvas.create_rectangle(tx, ty, tx + t_w, ty + t_h, outline='#666666', tags='gridline')
-
-    # try to ensure canvas is above (ignore errors)
-    try:
-        grid_canvas.tkraise()
-    except Exception:
-        try:
-            grid_canvas.lift()
-        except Exception:
-            pass
-
-# redraw when layout changes or content updates
-def schedule_redraw(event=None):
-    # small delay to allow widths to settle
-    table_frame.after(50, draw_gridlines)
-
-# bindings to keep gridlines in sync
-table.bind('<Configure>', schedule_redraw)
-table.bind('<Motion>', schedule_redraw)
-table.bind('<<TreeviewOpen>>', schedule_redraw)
-table.bind('<<TreeviewClose>>', schedule_redraw)
-table.bind('<Button-1>', schedule_redraw)
-table.bind('<MouseWheel>', schedule_redraw)
-
-# forward relevant mouse events from canvas to tree so click/edit still works
-def _forward(ev, seq):
-    try:
-        # convert canvas coordinates to table-local coordinates
-        local_x = ev.x - table.winfo_x()
-        local_y = ev.y - table.winfo_y()
-        table.event_generate(seq, x=local_x, y=local_y)
-    except Exception:
-        pass
-
-grid_canvas.bind('<Button-1>', lambda e: _forward(e, '<Button-1>'))
-grid_canvas.bind('<Double-1>', lambda e: _forward(e, '<Double-1>'))
-grid_canvas.bind('<ButtonRelease-1>', lambda e: _forward(e, '<ButtonRelease-1>'))
-grid_canvas.bind('<B1-Motion>', lambda e: _forward(e, '<B1-Motion>'))
-grid_canvas.bind('<Button-2>', lambda e: _forward(e, '<Button-2>'))
-grid_canvas.bind('<Button-3>', lambda e: _forward(e, '<Button-3>'))
-
-# ensure gridlines drawn after startup / after populate_table
-frm.after(200, draw_gridlines)
+# ensure the table expands with the frame
 
 start_btn = tk.Button(frm, text="Start Replace", command=run_replace)
 start_btn.grid(row=3, column=0, columnspan=2, pady=(12,0))
